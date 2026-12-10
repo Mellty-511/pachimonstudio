@@ -58,7 +58,7 @@ aside {
   width: auto;
   height: auto;
   background: #666;
-  outline: 1px solid #444;     /* border だと枠の分だけ表示エリアからはみ出し、ペンの位置もずれるため outline にする */
+  border: 1px solid #444;
 }
 
 #glCanvas {
@@ -204,6 +204,3 @@ aside {
   touch-action: none;
 }
 #hueBandsReset { width: 100%; margin-top: 6px; padding: 4px 0; font-size: 12px; cursor: pointer; }
-
-/* ── 画像サイズ表示 ── */
-.image-info { font-size: 12px; color: #444; white-space: nowrap; }

@@ -1,8 +1,7 @@
 // ==== 要素参照 ====
 const imageLoader = document.getElementById('imageLoader');
-const imageInfo   = document.getElementById('imageInfo');
 const canvas      = document.getElementById('imageCanvas');
-const ctx         = canvas.getContext('2d', { willReadFrequently: true });   // 大きな画像の読み書きが多いので、CPU側の canvas にする
+const ctx         = canvas.getContext('2d');
 const glCanvas    = document.getElementById('glCanvas');
 
 const curveCanvas = document.getElementById('curveCanvas');
@@ -97,9 +96,6 @@ const defaultParams = () => ({
 let params = defaultParams();
 
 let renderMode = 'gpu';
-let preferredMode = 'gpu';   // ユーザーが選んだ処理方式（画像が大きくて一時的に CPU になっても、小さい画像でここに戻す）
-let gpuImageOK = false;      // 現在の画像が GPU で扱えるサイズか
-let glMaxSize = 0;           // この GPU で扱える一辺の最大ピクセル数
 
 // ==== ユーティリティ ====
 function clamp(v, lo, hi) { return Number.isNaN(v) ? lo : Math.max(lo, Math.min(hi, v)); }
@@ -108,53 +104,27 @@ const to255    = (v) => Math.round(((v + 100) / 200) * 255);
 const from255  = (d) => Math.round((d / 255) * 200 - 100);
 
 // ==== 画像読込 ====
-// ブラウザの canvas が扱える実用上の上限。これを超える巨大画像だけ、やむを得ず縮小する
-const MAX_CANVAS_SIDE = 16384, MAX_CANVAS_PIXELS = 150e6;
-
 imageLoader.addEventListener('change', (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const url = URL.createObjectURL(file);
-  const img = new Image();
-  img.onload = () => {
-    URL.revokeObjectURL(url);
-    const srcW = img.naturalWidth, srcH = img.naturalHeight;
-    let w = srcW, h = srcH;
-    const lim = Math.min(1, MAX_CANVAS_SIDE / Math.max(w, h), Math.sqrt(MAX_CANVAS_PIXELS / (w * h)));
-    if (lim < 1) { w = Math.floor(w * lim); h = Math.floor(h * lim); }
-
-    canvas.width = w; canvas.height = h;               // 元の解像度のまま読み込む
-    ctx.drawImage(img, 0, 0, w, h);
-    originalImageData = ctx.getImageData(0, 0, w, h);
-    imageId++;
-    setupPenForImage(w, h);
-
-    // GPU で扱えるサイズか（テクスチャ・描画バッファの上限）。超える場合は CPU で処理する
-    gpuImageOK = glSupported && w <= glMaxSize && h <= glMaxSize;
-    if (gpuImageOK) {
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxW = 800, maxH = 600;
+      let w = img.width, h = img.height;
+      if (w > maxW || h > maxH) { const r = Math.min(maxW/w, maxH/h); w *= r; h *= r; }
+      canvas.width = w; canvas.height = h;
+      ctx.drawImage(img, 0, 0, w, h);
+      originalImageData = ctx.getImageData(0, 0, w, h);
+      imageId++;
+      penOverlay.width = canvas.width; penOverlay.height = canvas.height;
       glCanvas.width = w; glCanvas.height = h;
-      if (gl.drawingBufferWidth < w || gl.drawingBufferHeight < h) gpuImageOK = false;
-    }
-    if (gpuImageOK) {
-      gl.viewport(0, 0, w, h); uploadImageTexture(); resizeBlurTargets(w, h);
-    } else if (glSupported) {
-      glCanvas.width = 1; glCanvas.height = 1;         // 使わない GPU 側のメモリを解放
-      resizeBlurTargets(1, 1);
-    }
-    if (glSupported) {
-      renderMode = gpuImageOK ? preferredMode : 'cpu';
-      modeGPURadio.disabled = !gpuImageOK;
-      modeGPURadio.checked = renderMode === 'gpu'; modeCPURadio.checked = renderMode === 'cpu';
-    }
-    refreshModeNote();
-
-    imageInfo.textContent = w + ' × ' + h + ' px' +
-      (lim < 1 ? '（上限のため ' + srcW + '×' + srcH + ' から縮小）' : '（元の解像度）');
-    applyEffects();
-    pushHistory();
+      if (glSupported) { gl.viewport(0, 0, w, h); uploadImageTexture(); resizeBlurTargets(glCanvas.width, glCanvas.height); }
+      applyEffects();
+      pushHistory();
+    };
+    img.src = ev.target.result;
   };
-  img.onerror = () => { URL.revokeObjectURL(url); imageInfo.textContent = '画像を読み込めませんでした'; };
-  img.src = url;
+  reader.readAsDataURL(e.target.files[0]);
 }, false);
 
 // ================================================================
@@ -1057,8 +1027,6 @@ function initGL() {
     uSigma: gl.getUniformLocation(glBlurProgram, 'uSigma'),
   };
   gl.useProgram(glProgram);
-  glMaxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
-                       ...Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS)));
   return true;
 }
 
@@ -1164,20 +1132,9 @@ function renderGPU() {
 function measureCPU() { const t0 = performance.now(); applyEffectsCPU(); return performance.now() - t0; }
 function measureGPU() { const t0 = performance.now(); renderGPU(); gl.finish(); return performance.now() - t0; }
 
-const useGPU = () => renderMode === 'gpu' && glSupported && gpuImageOK;
-
-// 画面の更新は 1フレームに1回にまとめる（大きな画像でスライダーを動かしても、描画が溜まって固まらないように）
-let effectsQueued = false;
 function applyEffects() {
-  if (!originalImageData || effectsQueued) return;
-  effectsQueued = true;
-  requestAnimationFrame(() => { if (effectsQueued) { effectsQueued = false; renderNow(); } });
-}
-function flushEffects() { if (effectsQueued) { effectsQueued = false; renderNow(); } }   // 待たずに今すぐ描く
-
-function renderNow() {
   if (!originalImageData) return;
-  if (useGPU()) {
+  if (renderMode === 'gpu' && glSupported) {
     canvas.classList.add('layer-hidden'); glCanvas.classList.remove('layer-hidden');
     gpuTimeValue.textContent = measureGPU().toFixed(2);
   } else {
@@ -1186,23 +1143,13 @@ function renderNow() {
   }
 }
 
-// 処理方式の補足メッセージ（WebGL非対応のメッセージは起動時に出しているので触らない）
-function refreshModeNote() {
-  if (!glSupported) return;
-  if (!originalImageData) { gpuStatusNote.textContent = ''; return; }
-  const w = originalImageData.width, h = originalImageData.height, mp = w * h / 1e6;
-  if (!gpuImageOK)                       gpuStatusNote.textContent = '画像（' + w + '×' + h + '）がこのGPUの上限（' + glMaxSize + 'px）を超えるため、CPUで処理します。';
-  else if (renderMode === 'cpu' && mp > 4) gpuStatusNote.textContent = 'この画像は ' + mp.toFixed(1) + ' 百万画素あり、CPU処理は時間がかかります。GPU処理がおすすめです。';
-  else                                   gpuStatusNote.textContent = '';
-}
-
-modeGPURadio.addEventListener('change', () => { if (modeGPURadio.checked) { preferredMode = 'gpu'; renderMode = 'gpu'; refreshModeNote(); applyEffects(); } });
-modeCPURadio.addEventListener('change', () => { if (modeCPURadio.checked) { preferredMode = 'cpu'; renderMode = 'cpu'; refreshModeNote(); applyEffects(); } });
+modeGPURadio.addEventListener('change', () => { if (modeGPURadio.checked) { renderMode = 'gpu'; applyEffects(); } });
+modeCPURadio.addEventListener('change', () => { if (modeCPURadio.checked) { renderMode = 'cpu'; applyEffects(); } });
 
 benchmarkBtn.addEventListener('click', () => {
   if (!originalImageData) return;
   cpuTimeValue.textContent = measureCPU().toFixed(2);
-  if (glSupported && gpuImageOK) { glBlurKey = ''; gpuTimeValue.textContent = measureGPU().toFixed(2); }
+  if (glSupported) { glBlurKey = ''; gpuTimeValue.textContent = measureGPU().toFixed(2); }
 });
 
 // ================================================================
@@ -1228,23 +1175,11 @@ let penActive   = false;
 let penDiameter = 30;    // 画像ピクセル単位の直径
 let penDrag     = null;
 let penHover    = null;  // 最後にペンがあった位置 {ix, iy, scale}
-let penMax      = 200;   // ペンサイズの最大値（画像が大きいほど大きくなる）
-const OVERLAY_MAX = 2048;  // ペンの円を描く透明レイヤーの最大解像度（元画像が大きくても軽く保つ）
-
-// 画像を読み込んだときに、オーバーレイの解像度とペンサイズを画像の大きさに合わせる
-function setupPenForImage(w, h) {
-  const k = Math.min(1, OVERLAY_MAX / Math.max(w, h));
-  penOverlay.width = Math.max(1, Math.round(w * k)); penOverlay.height = Math.max(1, Math.round(h * k));
-  const longSide = Math.max(w, h);
-  penMax = Math.max(200, Math.round(longSide / 4));
-  penSizeSlider.max = penMax; penSizeNumber.max = penMax;
-  setPenSize(clamp(Math.round(longSide / 25), 1, penMax));        // 初期サイズは長辺の 1/25
-}
 
 function penImagePos(e) {
   const r = penOverlay.getBoundingClientRect();
-  const sx = originalImageData.width / r.width;          // 画像ピクセル ÷ 画面ピクセル
-  return { ix: (e.clientX - r.left) * sx, iy: (e.clientY - r.top) * (originalImageData.height / r.height), scale: sx };
+  const sx = penOverlay.width / r.width;
+  return { ix: (e.clientX - r.left) * sx, iy: (e.clientY - r.top) * (penOverlay.height / r.height), scale: sx };
 }
 
 // 円の内側の明るさ: 平均 c と、5%〜95% の範囲 [lo, hi]（すべて 0〜255）。画像の外なら null
@@ -1257,10 +1192,9 @@ function samplePen(cx, cy) {
   const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(w - 1, Math.ceil(cx + rad));
   const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(h - 1, Math.ceil(cy + rad));
   const hist = new Uint32Array(256);
-  const stride = Math.max(1, Math.floor(rad / 60));      // 大きな円は間引いて調べる（統計なので結果はほぼ変わらない）
   let sum = 0, n = 0;
-  for (let y = y0; y <= y1; y += stride) {
-    for (let x = x0; x <= x1; x += stride) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
       const dx = x + 0.5 - cx, dy = y + 0.5 - cy;
       if (dx * dx + dy * dy > r2) continue;
       const i = (y * w + x) * 4;
@@ -1285,17 +1219,15 @@ function samplePen(cx, cy) {
 function drawPenRing(pos) {
   const c = penOverlay.getContext('2d');
   c.clearRect(0, 0, penOverlay.width, penOverlay.height);
-  if (!pos || !originalImageData) return;
-  const ov = penOverlay.width / originalImageData.width;      // 画像ピクセル → オーバーレイのピクセル
-  const sp = pos.scale * ov;                                  // 画面1px あたりのオーバーレイのピクセル数
-  const cx = pos.ix * ov, cy = pos.iy * ov, rad = Math.max(0.5, penDiameter / 2) * ov;
-  const ring = (lw, col) => { c.lineWidth = lw * sp; c.strokeStyle = col; c.beginPath(); c.arc(cx, cy, rad, 0, Math.PI * 2); c.stroke(); };
+  if (!pos) return;
+  const s = pos.scale, rad = Math.max(0.5, penDiameter / 2);
+  const ring = (lw, col) => { c.lineWidth = lw * s; c.strokeStyle = col; c.beginPath(); c.arc(pos.ix, pos.iy, rad, 0, Math.PI * 2); c.stroke(); };
   ring(3.2, 'rgba(0,0,0,0.55)'); ring(1.3, '#fff');
   const cross = (lw, col) => {
-    const a = 4 * sp;
-    c.lineWidth = lw * sp; c.strokeStyle = col; c.beginPath();
-    c.moveTo(cx - a, cy); c.lineTo(cx + a, cy);
-    c.moveTo(cx, cy - a); c.lineTo(cx, cy + a); c.stroke();
+    const a = 4 * s;
+    c.lineWidth = lw * s; c.strokeStyle = col; c.beginPath();
+    c.moveTo(pos.ix - a, pos.iy); c.lineTo(pos.ix + a, pos.iy);
+    c.moveTo(pos.ix, pos.iy - a); c.lineTo(pos.ix, pos.iy + a); c.stroke();
   };
   cross(3, 'rgba(0,0,0,0.55)'); cross(1, '#fff');
 }
@@ -1354,7 +1286,7 @@ function setPenActive(on) {
 }
 
 function setPenSize(v) {
-  penDiameter = clamp(Math.round(v) || 1, 1, penMax);
+  penDiameter = clamp(Math.round(v) || 1, 1, 200);
   penSizeSlider.value = penDiameter; penSizeNumber.value = penDiameter;
   if (!penDrag) refreshPenHover();
 }
@@ -1381,7 +1313,7 @@ penOverlay.addEventListener('pointerdown', (e) => {
 });
 
 penOverlay.addEventListener('pointermove', (e) => {
-  if (!penActive || !originalImageData) return;
+  if (!penActive) return;
   if (penDrag) {
     // 上へドラッグ=明るく、下=暗く（Shiftで1/4の細かさ）。グループ全体を同じ量だけ動かす
     const k = e.shiftKey ? 0.25 : 1;
@@ -1552,7 +1484,6 @@ hueBandsResetBtn.addEventListener('click', () => { hueBands = newHueBands(); upd
 //   輝度が同じで色相だけが違う画像でも、「色相」の項目で色が変わる
 // ================================================================
 const STYLE_XS = [0, 43, 85, 128, 170, 213, 255];
-const statStride = (n) => Math.max(1, Math.floor(n / 1.5e6)) | 1;   // 画素数が多いときの間引き幅（奇数にして縞と重ならないように）
 const styleHueSlider  = document.getElementById('styleHue');
 const styleHueNumber  = document.getElementById('styleHueNumber');
 let styleRef = null, styleRefId = 0;
@@ -1565,8 +1496,7 @@ let styleCache   = null;
 function hueStatsFromData(px, offsetDeg) {
   const w = new Float64Array(360), sw = new Float64Array(360);
   let n = 0, total = 0;
-  const step = 4 * statStride(px.length / 4);
-  for (let i = 0; i < px.length; i += step) {
+  for (let i = 0; i < px.length; i += 4) {
     if (px[i+3] === 0) continue;
     total++;
     const r = px[i], g = px[i+1], b = px[i+2];
@@ -1601,8 +1531,7 @@ function computeSourceHist() {
   const key = [imageId, params.brightness, params.contrast, params.levelBlack, params.levelMid, params.levelWhite].join('|');
   if (srcHistCache.key === key) return srcHistCache;
   const f = makePreCurveLum(), d = originalImageData.data, hist = new Float64Array(256);
-  const step = 4 * statStride(d.length / 4);
-  for (let i = 0; i < d.length; i += step) {
+  for (let i = 0; i < d.length; i += 4) {
     if (d[i+3] === 0) continue;
     hist[Math.round(clamp255(f(d[i], d[i+1], d[i+2])))]++;
   }
@@ -1955,18 +1884,11 @@ document.getElementById('reset').addEventListener('click', () => {
 });
 
 document.getElementById('save').addEventListener('click', () => {
-  if (!originalImageData) return;
-  flushEffects();                                       // 描画待ちがあれば先に反映する
-  const src = useGPU() ? glCanvas : canvas;
-  src.toBlob((blob) => {
-    if (!blob) { alert('保存に失敗しました。画像が大きすぎる可能性があります。'); return; }
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.download = 'edited-image.png';
-    link.href = url;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-  }, 'image/png');
+  const src  = (renderMode === 'gpu' && glSupported) ? glCanvas : canvas;
+  const link = document.createElement('a');
+  link.download = 'edited-image.png';
+  link.href = src.toDataURL('image/png');
+  link.click();
 });
 
 // ================================================================
