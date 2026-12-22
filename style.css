@@ -58,7 +58,7 @@ aside {
   width: auto;
   height: auto;
   background: #666;
-  border: 1px solid #444;
+  outline: 1px solid #444;     /* border だと枠の分だけ表示エリアからはみ出し、ペンの位置もずれるため outline にする */
 }
 
 #glCanvas {
@@ -204,3 +204,185 @@ aside {
   touch-action: none;
 }
 #hueBandsReset { width: 100%; margin-top: 6px; padding: 4px 0; font-size: 12px; cursor: pointer; }
+
+/* ── 画像サイズ表示 ── */
+.image-info { font-size: 12px; color: #444; white-space: nowrap; }
+
+/* ── タッチ操作の共通設定 ── */
+#curveCanvas, #gradMapCanvas, .band-graph, #penOverlay {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+#curveCanvas, #gradMapCanvas { touch-action: none; }
+
+/* マウス用/タッチ用の説明文の切り替え */
+.only-touch { display: none; }
+@media (pointer: coarse) {
+  .only-touch { display: inline; }
+  .only-mouse { display: none; }
+}
+
+/* スマホ用の要素（PCでは非表示） */
+.file-btn, #mobileTabs { display: none; }
+
+/* ================================================================
+   スマホ・タブレット縦（狭い画面）
+   上: 画像 / 中: 選択中のタブのパネル / 下: タブ
+   ================================================================ */
+:root { --canvas-h: 42vh; }
+@supports (height: 1dvh) { :root { --canvas-h: 42dvh; } }
+
+@media (max-width: 820px), (pointer: coarse) and (max-height: 520px) {
+  body {
+    height: 100vh;
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    touch-action: manipulation;          /* ダブルタップ拡大の遅延をなくす */
+    -webkit-text-size-adjust: 100%;
+  }
+
+  header {
+    height: auto;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px;
+    padding-top: max(6px, env(safe-area-inset-top));
+    padding-left: max(8px, env(safe-area-inset-left));
+    padding-right: max(8px, env(safe-area-inset-right));
+  }
+  header h1, .header-sep { display: none; }
+  #imageLoader {                          /* 本体は隠して、ラベルをボタンとして使う */
+    position: absolute; width: 1px; height: 1px;
+    opacity: 0; overflow: hidden; pointer-events: none;
+  }
+  .file-btn {
+    display: inline-flex; align-items: center;
+    background: #0a84ff; color: #fff; border-radius: 6px;
+    font-weight: bold;
+  }
+  header button, .file-btn {
+    min-height: 38px; min-width: 40px;
+    padding: 0 12px; font-size: 14px;
+    box-sizing: border-box;
+  }
+  #save { margin-left: auto; }
+  .image-info {
+    order: 10; flex-basis: 100%;
+    font-size: 11px;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  .image-info:empty { display: none; }
+
+  main {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    grid-template-columns: 100%;
+    grid-template-rows: var(--canvas-h) minmax(0, 1fr) auto;
+    grid-template-areas: "canvas" "panels" "tabs";
+  }
+
+  #canvasArea {
+    grid-area: canvas;
+    padding: 4px;
+    box-sizing: border-box;
+    border-bottom: 1px solid #333;
+    min-height: 0;
+  }
+  #imageCanvas, #glCanvas { max-height: calc(var(--canvas-h) - 8px); }
+
+  #leftPanel, #rightPanel {
+    grid-area: panels;
+    border: none;
+    padding: 10px 12px 16px;
+    padding-left: max(12px, env(safe-area-inset-left));
+    padding-right: max(12px, env(safe-area-inset-right));
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    min-height: 0;
+  }
+
+  /* タブ: 選んだタブのパネルだけを出す */
+  body[data-mtab="curve"] #rightPanel,
+  body[data-mtab="tone"]  #rightPanel { display: none; }
+  body:not([data-mtab="curve"]):not([data-mtab="tone"]) #leftPanel { display: none; }
+  body[data-mtab="curve"]    [data-tab]:not([data-tab~="curve"]),
+  body[data-mtab="tone"]     [data-tab]:not([data-tab~="tone"]),
+  body[data-mtab="color"]    [data-tab]:not([data-tab~="color"]),
+  body[data-mtab="filter"]   [data-tab]:not([data-tab~="filter"]),
+  body[data-mtab="style"]    [data-tab]:not([data-tab~="style"]),
+  body[data-mtab="settings"] [data-tab]:not([data-tab~="settings"]) { display: none; }
+
+  #filterPanel > h2 { display: none; }
+  .filter-section { margin-top: 14px; padding-top: 12px; }
+  body[data-mtab="color"] .filter-section:has(#gradMapCanvas) { margin-top: 0; padding-top: 0; border-top: none; }
+
+  #mobileTabs {
+    grid-area: tabs;
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-top: 1px solid #333;
+    background: #dcdcd9;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  #mobileTabs::-webkit-scrollbar { display: none; }
+  #mobileTabs button {
+    flex: 1 0 auto;
+    min-height: 46px;
+    padding: 0 7px;
+    border: none;
+    background: none;
+    color: #333;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  #mobileTabs button.active {
+    color: #000;
+    font-weight: bold;
+    box-shadow: inset 0 3px 0 #0a84ff;
+    background: #e7e7e5;
+  }
+
+  /* 操作しやすい大きさ */
+  #curveCanvas { max-width: min(100%, 320px); margin: 0 auto; }
+  #toneCurvePanel { margin-bottom: 12px; }
+  .panel { padding: 12px; margin-bottom: 12px; }
+  .panel h2 { font-size: 14px; }
+  .control { gap: 8px; min-height: 38px; }
+  .control__label { font-size: 13px; min-width: 76px; }
+  .control__label.short { min-width: 32px; }
+  .control__number { width: 64px; padding: 4px; }
+  input[type="number"], select { font-size: 16px; }   /* 16px 未満だと iOS が入力時に拡大してしまう */
+  input[type="range"] { height: 30px; }
+  .levelPanel label { font-size: 13px; min-height: 38px; }
+  .levelPanel span { font-size: 13px; min-width: 38px; }
+  .radio-row { font-size: 14px; min-height: 36px; }
+  .radio-row input { width: 20px; height: 20px; }
+  .hint { font-size: 11px; }
+  .filter-title { font-size: 13px; }
+  .graph-title { font-size: 12px; }
+  #gradMapCanvas { height: 52px; }
+  #gradMapPreset { padding: 6px; }
+  #gradMapColorPicker { width: 56px; height: 36px; }
+  #benchmarkBtn, #styleApply, #hueBandsReset { min-height: 40px; font-size: 14px; }
+  #styleRef { font-size: 14px; }
+  .timing-display { font-size: 13px; }
+}
+
+/* スマホ横向き: 左に画像、右にパネル */
+@media (max-width: 820px) and (orientation: landscape),
+       (pointer: coarse) and (max-height: 520px) and (orientation: landscape) {
+  header { padding-top: 4px; padding-bottom: 4px; }
+  .image-info { display: none; }
+  main {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 44%);
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-areas: "canvas panels" "canvas tabs";
+  }
+  #canvasArea { border-bottom: none; border-right: 1px solid #333; }
+  #imageCanvas, #glCanvas { max-height: calc(100dvh - 60px); }
+}

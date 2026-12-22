@@ -2,15 +2,17 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>画像加工サイト</title>
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-mtab="curve">
 
 <header>
   <h1>画像加工サイト</h1>
   <input type="file" id="imageLoader" accept="image/*">
+  <label for="imageLoader" class="file-btn">画像を開く</label>
+  <span id="imageInfo" class="image-info"></span>
   <div class="header-sep"></div>
   <button id="undoBtn" disabled title="元に戻す (Ctrl+Z)">↩</button>
   <button id="redoBtn" disabled title="やり直す (Ctrl+Y)">↪</button>
@@ -22,13 +24,15 @@
 <main>
   <!-- 左 -->
   <aside id="leftPanel">
-    <label class="panel-label">トーンカーブ</label>
-    <div id="toneCurvePanel">
-      <canvas id="curveCanvas" width="256" height="256"></canvas>
-      <p class="hint">線をドラッグして変形 / 右クリックで点を削除</p>
+    <div class="tab-group" data-tab="curve">
+      <label class="panel-label">トーンカーブ</label>
+      <div id="toneCurvePanel">
+        <canvas id="curveCanvas" width="256" height="256"></canvas>
+        <p class="hint"><span class="only-mouse">線をドラッグして変形 / 右クリックで点を削除</span><span class="only-touch">線をドラッグして変形 / 点をダブルタップで削除</span></p>
+      </div>
     </div>
 
-    <div class="panel" id="penPanel">
+    <div class="panel" id="penPanel" data-tab="curve">
       <h2>ペン調整</h2>
       <label class="radio-row"><input type="checkbox" id="penToggle"> 画像をなぞってカーブを調整</label>
       <div class="control">
@@ -37,10 +41,10 @@
         <input type="number" id="penSizeNumber" class="control__number" min="1" max="200" value="30" step="1">
       </div>
       <div class="pen-readout" id="penReadout">―</div>
-      <p class="hint">ONにして画像をクリックし、上へドラッグで明るく、下へで暗く。円の中にある明るさの範囲（カーブ上の黄色い帯）をまとめて動かします。サイズを大きくするほど、動く範囲が広がります。<br>[ ] キーでサイズ変更 / Shiftで微調整</p>
+      <p class="hint">ONにして画像を<span class="only-mouse">クリック</span><span class="only-touch">タッチ</span>し、上へドラッグで明るく、下へで暗く。円の中にある明るさの範囲（カーブ上の黄色い帯）をまとめて動かします。サイズを大きくするほど、動く範囲が広がります。<span class="only-mouse"><br>[ ] キーでサイズ変更 / Shiftで微調整</span></p>
     </div>
 
-    <div id="colorAdjustPanel" class="panel vertical-controls">
+    <div id="colorAdjustPanel" class="panel vertical-controls" data-tab="tone">
       <h2>色調補正</h2>
       <div class="control">
         <label class="control__label">明度</label>
@@ -64,7 +68,7 @@
       </div>
     </div>
 
-    <div class="panel levelPanel">
+    <div class="panel levelPanel" data-tab="tone">
       <h2>レベル補正</h2>
       <label>黒側 <input type="range" id="levelBlack" min="0" max="254" value="0"> <span id="levelBlackValue">0</span></label>
       <label>中間 <input type="range" id="levelMid" min="0.2" max="5.0" step="0.01" value="1.0"> <span id="levelMidValue">1.00</span></label>
@@ -83,7 +87,7 @@
 
   <!-- 右 -->
   <aside id="rightPanel">
-    <div class="panel" id="renderModePanel">
+    <div class="panel" id="renderModePanel" data-tab="settings">
       <h2>処理方式</h2>
       <label class="radio-row"><input type="radio" name="renderMode" id="modeGPU" value="gpu" checked> GPU（WebGL）</label>
       <label class="radio-row"><input type="radio" name="renderMode" id="modeCPU" value="cpu"> CPU</label>
@@ -95,7 +99,7 @@
       <p class="gpu-status-note" id="gpuStatusNote"></p>
     </div>
 
-    <div class="panel" id="stylePanel">
+    <div class="panel" id="stylePanel" data-tab="style">
       <h2>スタイル転写</h2>
       <input type="file" id="styleRef" accept="image/*">
       <canvas id="styleRefThumb"></canvas>
@@ -118,10 +122,10 @@
       <button id="styleApply" type="button">この画像に再適用</button>
     </div>
 
-    <div class="panel" id="filterPanel">
+    <div class="panel" id="filterPanel" data-tab="filter color">
       <h2>フィルター</h2>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="filter">
         <div class="filter-title">シャープネス</div>
         <div class="control">
           <input type="range"  id="sharpness"       class="control__range" min="0" max="100" value="0" step="1">
@@ -129,7 +133,7 @@
         </div>
       </div>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="filter">
         <div class="filter-title">ガウスぼかし</div>
         <div class="control">
           <input type="range"  id="blur"       class="control__range" min="0" max="20" value="0" step="0.5">
@@ -138,10 +142,10 @@
         <p class="hint">半径（px）。大きいほど強くぼかします。0でオフ</p>
       </div>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="color">
         <div class="filter-title">グラデーションマップ</div>
         <canvas id="gradMapCanvas" width="256" height="40"></canvas>
-        <p class="hint">点をクリック: 色を変更 / ドラッグ: 移動<br>空白をクリック: 点を追加 / 右クリック: 削除</p>
+        <p class="hint"><span class="only-mouse">点をクリック: 色を変更 / ドラッグ: 移動<br>空白をクリック: 点を追加 / 右クリック: 削除</span><span class="only-touch">点をタップ: 色を変更 / ドラッグ: 移動<br>空白をタップ: 点を追加 / ダブルタップ: 削除</span></p>
         <div class="control gm-color">
           <label class="control__label" for="gradMapColorPicker">選択中の点の色</label>
           <input type="color" id="gradMapColorPicker" value="#ffffff" disabled>
@@ -161,17 +165,17 @@
         </div>
       </div>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="color">
         <div class="filter-title">色相別補正</div>
         <div class="graph-title">色相のずれ（上げ下げで、その色の色相を回す）</div>
         <canvas id="hueGraph" class="band-graph" width="216" height="84"></canvas>
         <div class="graph-title">彩度（上げ下げで、その色の鮮やかさを変える）</div>
         <canvas id="satGraph" class="band-graph" width="216" height="84"></canvas>
-        <p class="hint">下の色帯の位置が元の色相です。点を上下にドラッグ / ダブルクリックで0に戻す</p>
+        <p class="hint">下の色帯の位置が元の色相です。点を上下にドラッグ<span class="only-mouse"> / ダブルクリックで0に戻す</span><span class="only-touch"> / ダブルタップで0に戻す</span></p>
         <button id="hueBandsReset" type="button">色相別補正をリセット</button>
       </div>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="filter">
         <div class="filter-title">色収差</div>
         <div class="control">
           <label class="control__label short">横</label>
@@ -186,7 +190,7 @@
         <p class="hint">赤と青を逆方向にずらします（単位: px）</p>
       </div>
 
-      <div class="filter-section">
+      <div class="filter-section" data-tab="filter">
         <div class="filter-title">線画抽出</div>
         <div class="control">
           <label class="control__label">適用量</label>
@@ -205,8 +209,34 @@
         </div>
         <p class="hint">色調補正後の画像から輪郭だけを抜き出し、白地に黒線で表示します。適用量100で線画のみになります。</p>
       </div>
+
+      <div class="filter-section" data-tab="filter">
+        <div class="filter-title">ノイズ</div>
+        <div class="control">
+          <label class="control__label">量</label>
+          <input type="range"  id="noiseAmount"       class="control__range" min="0" max="100" value="0" step="1">
+          <input type="number" id="noiseAmountNumber" class="control__number" min="0" max="100" value="0" step="1">
+        </div>
+        <div class="control">
+          <label class="control__label">粒の大きさ</label>
+          <input type="range"  id="noiseSize"       class="control__range" min="1" max="10" value="1" step="0.5">
+          <input type="number" id="noiseSizeNumber" class="control__number" min="1" max="10" value="1" step="0.5">
+        </div>
+        <label class="radio-row"><input type="checkbox" id="noiseMono" checked> モノクロ（明るさだけを揺らす）</label>
+        <p class="hint">フィルムのような粒状ノイズを加えます。粒の大きさは保存する画像でのpx。オフにするとカラーノイズになります。</p>
+      </div>
     </div>
   </aside>
+
+  <!-- スマホ用タブ（狭い画面でだけ表示） -->
+  <nav id="mobileTabs" aria-label="編集メニュー">
+    <button type="button" data-tab-btn="curve" class="active">カーブ</button>
+    <button type="button" data-tab-btn="tone">色調</button>
+    <button type="button" data-tab-btn="color">カラー</button>
+    <button type="button" data-tab-btn="filter">フィルター</button>
+    <button type="button" data-tab-btn="style">スタイル</button>
+    <button type="button" data-tab-btn="settings">設定</button>
+  </nav>
 </main>
 
 <script src="script.js"></script>

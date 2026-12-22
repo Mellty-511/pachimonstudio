@@ -1,7 +1,8 @@
 // ==== 要素参照 ====
 const imageLoader = document.getElementById('imageLoader');
+const imageInfo   = document.getElementById('imageInfo');
 const canvas      = document.getElementById('imageCanvas');
-const ctx         = canvas.getContext('2d');
+const ctx         = canvas.getContext('2d', { willReadFrequently: true });   // 大きな画像の読み書きが多いので、CPU側の canvas にする
 const glCanvas    = document.getElementById('glCanvas');
 
 const curveCanvas = document.getElementById('curveCanvas');
@@ -62,6 +63,12 @@ const laSensNumber   = document.getElementById('lineArtSensNumber');
 const laThreshSlider = document.getElementById('lineArtThresh');
 const laThreshNumber = document.getElementById('lineArtThreshNumber');
 
+const noiseAmountSlider = document.getElementById('noiseAmount');
+const noiseAmountNumber = document.getElementById('noiseAmountNumber');
+const noiseSizeSlider   = document.getElementById('noiseSize');
+const noiseSizeNumber   = document.getElementById('noiseSizeNumber');
+const noiseMonoCheck    = document.getElementById('noiseMono');
+
 const modeGPURadio  = document.getElementById('modeGPU');
 const modeCPURadio  = document.getElementById('modeCPU');
 const benchmarkBtn  = document.getElementById('benchmarkBtn');
@@ -92,10 +99,16 @@ const defaultParams = () => ({
   lineArtAmount : 0,     // 線画抽出の適用量 0-100（0でオフ）
   lineArtSens   : 50,    // 感度 0-100
   lineArtThresh : 15,    // しきい値 0-100（これ以下の弱い輪郭は無視）
+  noiseAmount   : 0,     // ノイズの量 0-100（0でオフ）
+  noiseSize     : 1,     // 粒の大きさ(px, 保存する画像での値) 1-10
+  noiseMono     : true,  // true: 明るさだけ / false: カラーノイズ
 });
 let params = defaultParams();
 
 let renderMode = 'gpu';
+let preferredMode = 'gpu';   // ユーザーが選んだ処理方式（画像が大きくて一時的に CPU になっても、小さい画像でここに戻す）
+let gpuImageOK = false;      // 現在の画像が GPU で扱えるサイズか
+let glMaxSize = 0;           // この GPU で扱える一辺の最大ピクセル数
 
 // ==== ユーティリティ ====
 function clamp(v, lo, hi) { return Number.isNaN(v) ? lo : Math.max(lo, Math.min(hi, v)); }
@@ -103,28 +116,83 @@ const clamp255 = (v) => clamp(v, 0, 255);
 const to255    = (v) => Math.round(((v + 100) / 200) * 255);
 const from255  = (d) => Math.round((d / 255) * 200 - 100);
 
+// ==== 端末 ====
+// 指で操作する端末（スマホ・タブレット）。メモリと処理能力が限られるので、軽く動く設定にする
+const IS_TOUCH = window.matchMedia('(pointer: coarse)').matches;
+
 // ==== 画像読込 ====
+// ブラウザの canvas が扱える実用上の上限。これを超える巨大画像だけ、やむを得ず縮小する
+// （iOS Safari は canvas 1枚あたり約1677万画素が上限のため、タッチ端末では低めにする）
+const MAX_CANVAS_SIDE   = IS_TOUCH ? 8192 : 16384;
+const MAX_CANVAS_PIXELS = IS_TOUCH ? 16e6 : 150e6;
+
+// タッチ端末では、編集中は画面に合った解像度（プレビュー）で処理し、保存のときだけ元の解像度で処理する
+const PREVIEW_MAX = IS_TOUCH
+  ? clamp(Math.round(Math.max(screen.width, screen.height) * Math.min(window.devicePixelRatio || 1, 2)), 1024, 2048)
+  : Infinity;
+
+let fullSource = null, fullSourceURL = null;   // プレビューで編集しているときの元画像（保存用）
+let fullW = 0, fullH = 0;                      // 保存する解像度
+let renderScale = 1;                           // 処理中の画像 ÷ 保存する画像（ぼかし半径などの px 値の換算用）
+
 imageLoader.addEventListener('change', (e) => {
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    const img = new Image();
-    img.onload = () => {
-      const maxW = 800, maxH = 600;
-      let w = img.width, h = img.height;
-      if (w > maxW || h > maxH) { const r = Math.min(maxW/w, maxH/h); w *= r; h *= r; }
-      canvas.width = w; canvas.height = h;
-      ctx.drawImage(img, 0, 0, w, h);
-      originalImageData = ctx.getImageData(0, 0, w, h);
-      imageId++;
-      penOverlay.width = canvas.width; penOverlay.height = canvas.height;
+  const file = e.target.files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = () => {
+    if (fullSourceURL) URL.revokeObjectURL(fullSourceURL);
+    fullSource = null; fullSourceURL = null;
+
+    const srcW = img.naturalWidth, srcH = img.naturalHeight;
+    let fw = srcW, fh = srcH;
+    const lim = Math.min(1, MAX_CANVAS_SIDE / Math.max(fw, fh), Math.sqrt(MAX_CANVAS_PIXELS / (fw * fh)));
+    if (lim < 1) { fw = Math.floor(fw * lim); fh = Math.floor(fh * lim); }
+    fullW = fw; fullH = fh;
+
+    // 編集用の解像度（PCでは元の解像度のまま）
+    const ps = Math.min(1, PREVIEW_MAX / Math.max(fw, fh));
+    const w = ps < 1 ? Math.max(1, Math.round(fw * ps)) : fw;
+    const h = ps < 1 ? Math.max(1, Math.round(fh * ps)) : fh;
+    renderScale = w / fw;
+    if (ps < 1) { fullSource = img; fullSourceURL = url; }   // 保存時に使うので残しておく
+    else URL.revokeObjectURL(url);
+
+    canvas.width = w; canvas.height = h;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, w, h);
+    originalImageData = ctx.getImageData(0, 0, w, h);
+    imageId++;
+    setupPenForImage(w, h);
+
+    // GPU で扱えるサイズか（テクスチャ・描画バッファの上限）。超える場合は CPU で処理する
+    gpuImageOK = glSupported && w <= glMaxSize && h <= glMaxSize;
+    if (gpuImageOK) {
       glCanvas.width = w; glCanvas.height = h;
-      if (glSupported) { gl.viewport(0, 0, w, h); uploadImageTexture(); resizeBlurTargets(glCanvas.width, glCanvas.height); }
-      applyEffects();
-      pushHistory();
-    };
-    img.src = ev.target.result;
+      if (gl.drawingBufferWidth < w || gl.drawingBufferHeight < h) gpuImageOK = false;
+    }
+    if (gpuImageOK) {
+      gl.viewport(0, 0, w, h); uploadImageTexture(); releaseBlurTargets();
+    } else if (glSupported) {
+      glCanvas.width = 1; glCanvas.height = 1;         // 使わない GPU 側のメモリを解放
+      releaseBlurTargets();
+    }
+    if (glSupported) {
+      renderMode = gpuImageOK ? preferredMode : 'cpu';
+      modeGPURadio.disabled = !gpuImageOK;
+      modeGPURadio.checked = renderMode === 'gpu'; modeCPURadio.checked = renderMode === 'cpu';
+    }
+    refreshModeNote();
+
+    imageInfo.textContent = fw + ' × ' + fh + ' px' +
+      (lim < 1 ? '（上限のため ' + srcW + '×' + srcH + ' から縮小）' : '（元の解像度）') +
+      (renderScale < 1 ? ' / 編集プレビュー ' + w + '×' + h + '・保存は ' + fw + '×' + fh : '');
+    applyEffects();
+    pushHistory();
   };
-  reader.readAsDataURL(e.target.files[0]);
+  img.onerror = () => { URL.revokeObjectURL(url); imageInfo.textContent = '画像を読み込めませんでした'; };
+  if (IS_TOUCH) imageLoader.value = '';     // スマホでは入力欄を隠しているので、同じ写真をもう一度選べるように空にする
+  img.src = url;
 }, false);
 
 // ================================================================
@@ -192,6 +260,9 @@ function restoreState(state) {
   laAmountSlider.value = params.lineArtAmount; laAmountNumber.value = params.lineArtAmount;
   laSensSlider.value   = params.lineArtSens;   laSensNumber.value   = params.lineArtSens;
   laThreshSlider.value = params.lineArtThresh; laThreshNumber.value = params.lineArtThresh;
+  noiseAmountSlider.value = params.noiseAmount; noiseAmountNumber.value = params.noiseAmount;
+  noiseSizeSlider.value   = params.noiseSize;   noiseSizeNumber.value   = params.noiseSize;
+  noiseMonoCheck.checked  = params.noiseMono;
   levelBlack.value = params.levelBlack; levelBlackValue.textContent = params.levelBlack;
   levelMid.value   = params.levelMid;   levelMidValue.textContent   = params.levelMid.toFixed(2);
   levelWhite.value = params.levelWhite; levelWhiteValue.textContent = params.levelWhite;
@@ -297,8 +368,8 @@ function getCurvePos(e) {
   };
 }
 
-function nearestCurvePoint(x, y) {
-  let idx = -1, best = CURVE_HIT_R2;
+function nearestCurvePoint(x, y, r2 = CURVE_HIT_R2) {
+  let idx = -1, best = r2;
   toneCurvePoints.forEach((p, i) => { const d = (p.x-x)**2+(p.y-y)**2; if (d < best) { best = d; idx = i; } });
   return idx;
 }
@@ -312,26 +383,62 @@ function addCurvePoint(x, y) {
   return at;
 }
 
-let curveDragging = null;
-curveCanvas.addEventListener('mousedown', e => {
+// ドラッグ中に指がキャンバスの外へ出ても追いかけられるようにする（失敗しても操作は続ける）
+function capturePointer(el, e) { try { el.setPointerCapture(e.pointerId); } catch (_) {} }
+
+// ダブルタップ判定（タッチ用。右クリックの代わり）
+//   pointerdown ごとに呼ぶと、直前のタップから短い時間・近い位置なら true を返す
+const DOUBLE_TAP_MS = 320, DOUBLE_TAP_DIST = 28;
+function makeDoubleTap() {
+  let last = null;
+  return (e) => {
+    const now = performance.now();
+    const hit = !!last && now - last.t < DOUBLE_TAP_MS && Math.hypot(e.clientX - last.x, e.clientY - last.y) < DOUBLE_TAP_DIST;
+    last = hit ? null : { t: now, x: e.clientX, y: e.clientY };   // 3回目のタップは新しい1回目として数える
+    return hit;
+  };
+}
+// 指のぶれでドラッグ扱いにならないよう、少し動くまでは止めておく
+const TOUCH_SLOP = 6;
+const movedBeyond = (s, e) => !s || Math.hypot(e.clientX - s.x, e.clientY - s.y) > TOUCH_SLOP;
+
+const curveDoubleTap = makeDoubleTap();
+let curveDragging = null, curveTouchStart = null, curvePointerType = 'mouse';
+curveCanvas.addEventListener('pointerdown', e => {
+  curvePointerType = e.pointerType;
+  if (e.button !== 0) return;
+  const touch = e.pointerType !== 'mouse';
   const { x, y } = getCurvePos(e);
-  const idx = nearestCurvePoint(x, y);
+  const idx = nearestCurvePoint(x, y, touch ? 22 * 22 : CURVE_HIT_R2);   // 指は当たり判定を広く
+  // タッチ: 中間の点をダブルタップで削除
+  if (touch && curveDoubleTap(e) && idx > 0 && idx < toneCurvePoints.length - 1) {
+    toneCurvePoints.splice(idx, 1); curveDragging = null;
+    updateToneCurve(); pushHistory();
+    e.preventDefault();
+    return;
+  }
   if (idx !== -1) { curveDragging = idx; }
   else { const ni = addCurvePoint(x, y); if (ni !== -1) { curveDragging = ni; updateToneCurve(); } }
-});
-curveCanvas.addEventListener('mousemove', e => {
   if (curveDragging === null) return;
+  curveTouchStart = touch ? { x: e.clientX, y: e.clientY } : null;
+  capturePointer(curveCanvas, e);
+  e.preventDefault();
+});
+curveCanvas.addEventListener('pointermove', e => {
+  if (curveDragging === null) return;
+  if (curveTouchStart) { if (!movedBeyond(curveTouchStart, e)) return; curveTouchStart = null; }
   const { x, y } = getCurvePos(e);
   const pts = toneCurvePoints, i = curveDragging, isEnd = i === 0 || i === pts.length-1;
   if (!isEnd) pts[i].x = clamp(Math.round(x), pts[i-1].x+CURVE_MIN_GAP, pts[i+1].x-CURVE_MIN_GAP);
   pts[i].y = clamp(Math.round(y), 0, 255);
   updateToneCurve();
 });
-function endCurveDrag() { if (curveDragging !== null) { pushHistory(); curveDragging = null; } }
-curveCanvas.addEventListener('mouseup', endCurveDrag);
-curveCanvas.addEventListener('mouseleave', endCurveDrag);
+function endCurveDrag() { curveTouchStart = null; if (curveDragging !== null) { pushHistory(); curveDragging = null; } }
+curveCanvas.addEventListener('pointerup', endCurveDrag);
+curveCanvas.addEventListener('pointercancel', endCurveDrag);
 curveCanvas.addEventListener('contextmenu', e => {
   e.preventDefault();
+  if (curvePointerType !== 'mouse') return;      // タッチの長押しメニューでは消さない（ダブルタップで消す）
   const { x, y } = getCurvePos(e);
   const idx = nearestCurvePoint(x, y);
   if (idx > 0 && idx < toneCurvePoints.length - 1) { toneCurvePoints.splice(idx, 1); updateToneCurve(); pushHistory(); }
@@ -410,8 +517,9 @@ function getGradMapX(e) {
   return clamp(Math.round((e.clientX - r.left) * (256 / r.width)), 0, 255);
 }
 
+let gradPointerType = 'mouse';
 function nearestGradStop(x) {
-  let idx = -1, best = GRAD_HIT_R;
+  let idx = -1, best = gradPointerType === 'mouse' ? GRAD_HIT_R : 18;   // 指は当たり判定を広く
   gradientMapStops.forEach((s, i) => { const d = Math.abs(s.pos - x); if (d < best) { best = d; idx = i; } });
   return idx;
 }
@@ -443,25 +551,51 @@ colorPicker.addEventListener('input', () => {
 });
 colorPicker.addEventListener('change', pushHistory);
 
-gradMapCanvas.addEventListener('mousedown', e => {
+// タッチでは、ダブルタップ（削除）と区別するため、カラーピッカーは少し待ってから開く
+const gradDoubleTap = makeDoubleTap();
+let gradPickerTimer = null;
+function cancelGradPicker() { if (gradPickerTimer) { clearTimeout(gradPickerTimer); gradPickerTimer = null; } }
+function openGradColorPickerSoon() {
+  cancelGradPicker();
+  if (gradPointerType === 'mouse') { openGradColorPicker(); return; }
+  gradPickerTimer = setTimeout(() => { gradPickerTimer = null; openGradColorPicker(); }, DOUBLE_TAP_MS);
+}
+
+gradMapCanvas.addEventListener('pointerdown', e => {
+  gradPointerType = e.pointerType;
+  if (e.button !== 0) return;
   const x = getGradMapX(e);
   const idx = nearestGradStop(x);
   gradDragged = false; gradWasDragged = false; gradDragStartX = x;
-  // mousedown では「ドラッグ開始の準備」だけ行う
+  // タッチ: 点をダブルタップで削除
+  if (e.pointerType !== 'mouse' && gradDoubleTap(e) && idx !== -1) {
+    cancelGradPicker();
+    gradWasDragged = true;                 // このあとの click で点が追加されたりピッカーが開いたりしないように
+    draggingGradIdx = null;
+    if (gradientMapStops.length > 2) {
+      gradientMapStops.splice(idx, 1);
+      selectedGradStop = null;
+      updateGradientMap(); pushHistory();
+    }
+    return;
+  }
+  // pointerdown では「ドラッグ開始の準備」だけ行う
   // 点の追加・カラーピッカーは click イベントで処理する（信頼済みイベントコンテキストが必要）
   if (idx !== -1) {
     selectedGradStop = idx; draggingGradIdx = idx;
+    capturePointer(gradMapCanvas, e);
     drawGradMapUI();
   } else {
     draggingGradIdx = null; // 空エリアへのドラッグは無視
   }
 });
 
-gradMapCanvas.addEventListener('mousemove', e => {
+gradMapCanvas.addEventListener('pointermove', e => {
   if (draggingGradIdx === null) return;
   const x = getGradMapX(e);
   if (!gradDragged && Math.abs(x - gradDragStartX) > 3) {
     gradDragged = true; gradWasDragged = true;
+    cancelGradPicker();
   }
   if (!gradDragged) return;
   const stops = gradientMapStops, i = draggingGradIdx;
@@ -471,16 +605,13 @@ gradMapCanvas.addEventListener('mousemove', e => {
   updateGradientMap();
 });
 
-gradMapCanvas.addEventListener('mouseup', () => {
+function endGradDrag() {
   if (draggingGradIdx !== null && gradDragged) pushHistory();
   draggingGradIdx = null;
   gradDragged = false;
-});
-gradMapCanvas.addEventListener('mouseleave', () => {
-  if (draggingGradIdx !== null && gradDragged) pushHistory();
-  draggingGradIdx = null;
-  gradDragged = false;
-});
+}
+gradMapCanvas.addEventListener('pointerup', endGradDrag);
+gradMapCanvas.addEventListener('pointercancel', endGradDrag);
 
 // ★ click イベントは「信頼済みのユーザー操作」として扱われるため
 //    showPicker() / click() がここから呼ぶと確実に動作する
@@ -495,7 +626,7 @@ gradMapCanvas.addEventListener('click', e => {
     // 既存の点をクリック → カラーピッカーを開く
     selectedGradStop = idx;
     drawGradMapUI();
-    openGradColorPicker();
+    openGradColorPickerSoon();
   } else {
     // 空の場所をクリック → 新しい点を追加してカラーピッカーを開く
     const ci = clamp(x, 0, 255);
@@ -505,12 +636,13 @@ gradMapCanvas.addEventListener('click', e => {
     gradientMapStops.sort((a, bv) => a.pos - bv.pos);
     selectedGradStop = gradientMapStops.findIndex(s => s.pos === x);
     updateGradientMap();
-    openGradColorPicker();
+    openGradColorPickerSoon();
   }
 });
 
 gradMapCanvas.addEventListener('contextmenu', e => {
   e.preventDefault();
+  if (gradPointerType !== 'mouse') return;      // タッチの長押しメニューでは消さない（ダブルタップで消す）
   const idx = nearestGradStop(getGradMapX(e));
   if (idx !== -1 && gradientMapStops.length > 2) {
     gradientMapStops.splice(idx, 1);
@@ -696,9 +828,11 @@ function applyEffectsCPU() {
   const src = originalImageData.data, w = originalImageData.width, h = originalImageData.height;
 
   // 前処理: ぼかし → 色収差 → シャープネス（GPU版と同じ順序）
+  // ぼかし半径・色収差の px 値は保存する解像度での値なので、プレビューでは縮小率をかける
+  const caX = Math.round(params.caX * renderScale), caY = Math.round(params.caY * renderScale);
   let base = src;
-  if (params.blur > 0)                      base = gaussianBlurImageData(base, w, h, params.blur);
-  if (params.caX !== 0 || params.caY !== 0) base = aberrateImageData(base, w, h, params.caX, params.caY);
+  if (params.blur > 0)          base = gaussianBlurImageData(base, w, h, params.blur * renderScale);
+  if (caX !== 0 || caY !== 0)   base = aberrateImageData(base, w, h, caX, caY);
   if (params.sharpness > 0)                 base = sharpenImageData(base, w, h, params.sharpness);
 
   const imageData = new ImageData(new Uint8ClampedArray(src), w, h);
@@ -764,7 +898,47 @@ function applyEffectsCPU() {
     else      { data[i] = r; data[i+1] = g; data[i+2] = b; }
   }
   if (proc) applyLineArt(proc, data, w, h);
+  if (params.noiseAmount > 0) applyNoise(data, w, h);
   ctx.putImageData(imageData, 0, 0);
+}
+
+// ================================================================
+// ノイズ（粒状感）
+//   正規分布の乱数を 512×512 の表にしておき、CPU と GPU で同じ表を引く（どちらで処理しても同じ粒になる）
+//   粒は保存する画像のピクセル座標で決まるので、何度描き直しても同じ場所に同じ粒が出る
+// ================================================================
+const NOISE_N = 512, NOISE_SCALE = 42, NOISE_MAX_STD = 40;   // 表の値 = 128 + 42×z / 量100で標準偏差40（0〜255の段階）
+const noiseTable = (() => {
+  let s = 0x2f6b1d3;                                    // 固定のシード（mulberry32）
+  const rand = () => { s = (s + 0x6D2B79F5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+  const t = new Uint8Array(NOISE_N * NOISE_N * 4);
+  for (let i = 0; i < t.length; i++) t[i] = clamp(Math.round(128 + NOISE_SCALE * clamp(gauss(), -3, 3)), 0, 255);
+  return t;                                             // R,G,B: カラー用 / A: モノクロ用
+})();
+
+// 1段階あたりの強さ。プレビューで粒が 1px より小さくなるときは、縮小で平均される分だけ弱める
+function noiseGain() {
+  const cellPx = params.noiseSize * renderScale;
+  return params.noiseAmount / 100 * NOISE_MAX_STD / NOISE_SCALE * Math.min(1, cellPx);
+}
+
+function applyNoise(data, w, h) {
+  const k = noiseGain(), inv = 1 / (params.noiseSize * renderScale), M = NOISE_N - 1, T = noiseTable;
+  const col = new Int32Array(w);
+  for (let x = 0; x < w; x++) col[x] = (Math.floor((x + 0.5) * inv) & M) * 4;
+  for (let y = 0; y < h; y++) {
+    const row = (Math.floor((y + 0.5) * inv) & M) * NOISE_N * 4;
+    for (let x = 0, i = y * w * 4; x < w; x++, i += 4) {
+      const t = row + col[x];
+      if (params.noiseMono) {
+        const d = (T[t+3] - 128) * k;
+        data[i] += d; data[i+1] += d; data[i+2] += d;   // Uint8ClampedArray なので 0〜255 に収まる
+      } else {
+        data[i] += (T[t] - 128) * k; data[i+1] += (T[t+1] - 128) * k; data[i+2] += (T[t+2] - 128) * k;
+      }
+    }
+  }
 }
 
 // ================================================================
@@ -775,6 +949,7 @@ let glImageTexture = null, glLutTexture = null, glGradMapTexture = null;
 let glBlurProgram = null, glBlurU = null, glBlurA = null, glBlurB = null;
 let glBlurKey = '', glImageVersion = 0;   // ぼかし結果のキャッシュ用
 let glHueTexture = null;                  // 色相別補正のLUT（256×1）
+let glNoiseTexture = null;                // ノイズの表（512×512）
 let glSupported = false;
 
 const VERT = `
@@ -795,6 +970,8 @@ uniform float uLevelBlack, uLevelWhite, uLevelGamma;
 uniform float uSharpness, uGradMapOpacity, uHueBands;
 uniform vec2  uCA;   // 色収差 (横px, 縦px)
 uniform float uLineAmount, uLineSens, uLineThresh;   // 線画抽出
+uniform sampler2D uNoise;                            // ノイズの表
+uniform float uNoiseGain, uNoiseInv, uNoiseMono, uImageH;
 
 vec3 rgb2hsv(vec3 c) {
   vec4 K = vec4(0.0,-1.0/3.0,2.0/3.0,-1.0);
@@ -911,6 +1088,15 @@ void main() {
     px = mix(px, vec3((1.0 - ln) * 255.0), uLineAmount / 100.0);
   }
 
+  // ノイズ（CPU版と同じ表・同じ座標で引く。座標は左上原点のピクセル中心）
+  if (uNoiseGain > 0.0) {
+    vec2 pc   = vec2(gl_FragCoord.x, uImageH - gl_FragCoord.y);
+    vec2 cell = mod(floor(pc * uNoiseInv), ${NOISE_N}.0);
+    vec4 n    = texture2D(uNoise, (cell + 0.5) / ${NOISE_N}.0) * 255.0 - 128.0;
+    px += (uNoiseMono > 0.5 ? n.aaa : n.rgb) * uNoiseGain;
+    px = clamp(px, 0.0, 255.0);
+  }
+
   gl_FragColor = vec4(px / 255.0, 1.0);
 }`;
 
@@ -989,6 +1175,10 @@ function initGL() {
   glGradMapTexture = makeTex(gl.LINEAR);
   glHueTexture     = makeTex(gl.NEAREST);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([127, 127, 0, 255]));
+  glNoiseTexture   = makeTex(gl.NEAREST);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);      // 表の行の並びを CPU 版と同じにする
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, NOISE_N, NOISE_N, 0, gl.RGBA, gl.UNSIGNED_BYTE, noiseTable);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
 
   glUniforms = {
     uImage:          gl.getUniformLocation(glProgram, 'uImage'),
@@ -1010,6 +1200,11 @@ function initGL() {
     uLineSens:       gl.getUniformLocation(glProgram, 'uLineSens'),
     uLineThresh:     gl.getUniformLocation(glProgram, 'uLineThresh'),
     uCA:             gl.getUniformLocation(glProgram, 'uCA'),
+    uNoise:          gl.getUniformLocation(glProgram, 'uNoise'),
+    uNoiseGain:      gl.getUniformLocation(glProgram, 'uNoiseGain'),
+    uNoiseInv:       gl.getUniformLocation(glProgram, 'uNoiseInv'),
+    uNoiseMono:      gl.getUniformLocation(glProgram, 'uNoiseMono'),
+    uImageH:         gl.getUniformLocation(glProgram, 'uImageH'),
   };
 
   // ガウスぼかし用プログラム
@@ -1027,6 +1222,8 @@ function initGL() {
     uSigma: gl.getUniformLocation(glBlurProgram, 'uSigma'),
   };
   gl.useProgram(glProgram);
+  glMaxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+                       ...Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS)));
   return true;
 }
 
@@ -1041,16 +1238,25 @@ function createBlurTarget(w, h) {
   return { tex, fbo };
 }
 
-function resizeBlurTargets(w, h) {
+// ぼかしを使うときだけ作る（使わない間は GPU メモリを空けておく）
+let glBlurW = 0, glBlurH = 0;
+function releaseBlurTargets() {
   [glBlurA, glBlurB].forEach(t => { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } });
+  glBlurA = glBlurB = null; glBlurW = glBlurH = 0;
+  glBlurKey = '';
+}
+function ensureBlurTargets(w, h) {
+  if (glBlurA && glBlurW === w && glBlurH === h) return;
+  releaseBlurTargets();
   glBlurA = createBlurTarget(w, h);
   glBlurB = createBlurTarget(w, h);
-  glBlurKey = '';
+  glBlurW = w; glBlurH = h;
 }
 
 // 原画像 →(横)→ A →(縦)→ B。半径・画像が同じならキャッシュを使う
 function runBlurPasses() {
-  const key = params.blur + ':' + glImageVersion;
+  const sigma = params.blur * renderScale;
+  const key = sigma + ':' + glImageVersion;
   if (key === glBlurKey) return;
   const w = glCanvas.width, h = glCanvas.height;
 
@@ -1058,7 +1264,7 @@ function runBlurPasses() {
   gl.viewport(0, 0, w, h);
   gl.activeTexture(gl.TEXTURE0);
   gl.uniform1i(glBlurU.uTex, 0);
-  gl.uniform1f(glBlurU.uSigma, params.blur);
+  gl.uniform1f(glBlurU.uSigma, sigma);
 
   gl.bindFramebuffer(gl.FRAMEBUFFER, glBlurA.fbo);
   gl.bindTexture(gl.TEXTURE_2D, glImageTexture);
@@ -1074,10 +1280,10 @@ function runBlurPasses() {
   glBlurKey = key;
 }
 
-function uploadImageTexture() {
+function uploadImageTexture(src = originalImageData) {
   glImageVersion++;
   gl.bindTexture(gl.TEXTURE_2D, glImageTexture);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
 }
 
 function uploadLutTexture() {
@@ -1098,7 +1304,7 @@ function uploadGradMapTexture() {
 function renderGPU() {
   // ぼかしが有効なら、ぼかし済みテクスチャをソース画像として使う
   let srcTex = glImageTexture;
-  if (params.blur > 0 && glBlurB) { runBlurPasses(); srcTex = glBlurB.tex; }
+  if (params.blur > 0) { ensureBlurTargets(glCanvas.width, glCanvas.height); runBlurPasses(); srcTex = glBlurB.tex; }
 
   gl.useProgram(glProgram);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex);           gl.uniform1i(glUniforms.uImage,   0);
@@ -1117,10 +1323,16 @@ function renderGPU() {
   gl.uniform1f(glUniforms.uLevelGamma,     params.levelMid);
   gl.uniform1f(glUniforms.uSharpness,      params.sharpness);
   gl.uniform1f(glUniforms.uGradMapOpacity, params.gradMapOpacity);
-  gl.uniform2f(glUniforms.uCA,             params.caX, params.caY);
+  gl.uniform2f(glUniforms.uCA,             params.caX * renderScale, params.caY * renderScale);
   gl.uniform1f(glUniforms.uLineAmount,     params.lineArtAmount);
   gl.uniform1f(glUniforms.uLineSens,       params.lineArtSens);
   gl.uniform1f(glUniforms.uLineThresh,     params.lineArtThresh);
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, glNoiseTexture);   gl.uniform1i(glUniforms.uNoise,   4);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.uniform1f(glUniforms.uNoiseGain,      params.noiseAmount > 0 ? noiseGain() : 0);
+  gl.uniform1f(glUniforms.uNoiseInv,       1 / (params.noiseSize * renderScale));
+  gl.uniform1f(glUniforms.uNoiseMono,      params.noiseMono ? 1 : 0);
+  gl.uniform1f(glUniforms.uImageH,         glCanvas.height);
 
   gl.clear(gl.COLOR_BUFFER_BIT);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -1132,24 +1344,47 @@ function renderGPU() {
 function measureCPU() { const t0 = performance.now(); applyEffectsCPU(); return performance.now() - t0; }
 function measureGPU() { const t0 = performance.now(); renderGPU(); gl.finish(); return performance.now() - t0; }
 
+const useGPU = () => renderMode === 'gpu' && glSupported && gpuImageOK;
+
+// 画面の更新は 1フレームに1回にまとめる（大きな画像でスライダーを動かしても、描画が溜まって固まらないように）
+let effectsQueued = false;
 function applyEffects() {
+  if (!originalImageData || effectsQueued) return;
+  effectsQueued = true;
+  requestAnimationFrame(() => { if (effectsQueued) { effectsQueued = false; renderNow(); } });
+}
+function flushEffects() { if (effectsQueued) { effectsQueued = false; renderNow(); } }   // 待たずに今すぐ描く
+
+function renderNow() {
   if (!originalImageData) return;
-  if (renderMode === 'gpu' && glSupported) {
+  if (useGPU()) {
     canvas.classList.add('layer-hidden'); glCanvas.classList.remove('layer-hidden');
-    gpuTimeValue.textContent = measureGPU().toFixed(2);
+    // 計測用の gl.finish() は GPU の完了まで画面の操作を止めるので、タッチ端末では計測ボタンのときだけにする
+    if (IS_TOUCH) renderGPU();
+    else gpuTimeValue.textContent = measureGPU().toFixed(2);
   } else {
     glCanvas.classList.add('layer-hidden'); canvas.classList.remove('layer-hidden');
     cpuTimeValue.textContent = measureCPU().toFixed(2);
   }
 }
 
-modeGPURadio.addEventListener('change', () => { if (modeGPURadio.checked) { renderMode = 'gpu'; applyEffects(); } });
-modeCPURadio.addEventListener('change', () => { if (modeCPURadio.checked) { renderMode = 'cpu'; applyEffects(); } });
+// 処理方式の補足メッセージ（WebGL非対応のメッセージは起動時に出しているので触らない）
+function refreshModeNote() {
+  if (!glSupported) return;
+  if (!originalImageData) { gpuStatusNote.textContent = ''; return; }
+  const w = originalImageData.width, h = originalImageData.height, mp = w * h / 1e6;
+  if (!gpuImageOK)                       gpuStatusNote.textContent = '画像（' + w + '×' + h + '）がこのGPUの上限（' + glMaxSize + 'px）を超えるため、CPUで処理します。';
+  else if (renderMode === 'cpu' && mp > 4) gpuStatusNote.textContent = 'この画像は ' + mp.toFixed(1) + ' 百万画素あり、CPU処理は時間がかかります。GPU処理がおすすめです。';
+  else                                   gpuStatusNote.textContent = '';
+}
+
+modeGPURadio.addEventListener('change', () => { if (modeGPURadio.checked) { preferredMode = 'gpu'; renderMode = 'gpu'; refreshModeNote(); applyEffects(); } });
+modeCPURadio.addEventListener('change', () => { if (modeCPURadio.checked) { preferredMode = 'cpu'; renderMode = 'cpu'; refreshModeNote(); applyEffects(); } });
 
 benchmarkBtn.addEventListener('click', () => {
   if (!originalImageData) return;
   cpuTimeValue.textContent = measureCPU().toFixed(2);
-  if (glSupported) { glBlurKey = ''; gpuTimeValue.textContent = measureGPU().toFixed(2); }
+  if (glSupported && gpuImageOK) { glBlurKey = ''; gpuTimeValue.textContent = measureGPU().toFixed(2); }
 });
 
 // ================================================================
@@ -1175,11 +1410,23 @@ let penActive   = false;
 let penDiameter = 30;    // 画像ピクセル単位の直径
 let penDrag     = null;
 let penHover    = null;  // 最後にペンがあった位置 {ix, iy, scale}
+let penMax      = 200;   // ペンサイズの最大値（画像が大きいほど大きくなる）
+const OVERLAY_MAX = 2048;  // ペンの円を描く透明レイヤーの最大解像度（元画像が大きくても軽く保つ）
+
+// 画像を読み込んだときに、オーバーレイの解像度とペンサイズを画像の大きさに合わせる
+function setupPenForImage(w, h) {
+  const k = Math.min(1, OVERLAY_MAX / Math.max(w, h));
+  penOverlay.width = Math.max(1, Math.round(w * k)); penOverlay.height = Math.max(1, Math.round(h * k));
+  const longSide = Math.max(w, h);
+  penMax = Math.max(200, Math.round(longSide / 4));
+  penSizeSlider.max = penMax; penSizeNumber.max = penMax;
+  setPenSize(clamp(Math.round(longSide / 25), 1, penMax));        // 初期サイズは長辺の 1/25
+}
 
 function penImagePos(e) {
   const r = penOverlay.getBoundingClientRect();
-  const sx = penOverlay.width / r.width;
-  return { ix: (e.clientX - r.left) * sx, iy: (e.clientY - r.top) * (penOverlay.height / r.height), scale: sx };
+  const sx = originalImageData.width / r.width;          // 画像ピクセル ÷ 画面ピクセル
+  return { ix: (e.clientX - r.left) * sx, iy: (e.clientY - r.top) * (originalImageData.height / r.height), scale: sx };
 }
 
 // 円の内側の明るさ: 平均 c と、5%〜95% の範囲 [lo, hi]（すべて 0〜255）。画像の外なら null
@@ -1192,9 +1439,10 @@ function samplePen(cx, cy) {
   const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(w - 1, Math.ceil(cx + rad));
   const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(h - 1, Math.ceil(cy + rad));
   const hist = new Uint32Array(256);
+  const stride = Math.max(1, Math.floor(rad / 60));      // 大きな円は間引いて調べる（統計なので結果はほぼ変わらない）
   let sum = 0, n = 0;
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
+  for (let y = y0; y <= y1; y += stride) {
+    for (let x = x0; x <= x1; x += stride) {
       const dx = x + 0.5 - cx, dy = y + 0.5 - cy;
       if (dx * dx + dy * dy > r2) continue;
       const i = (y * w + x) * 4;
@@ -1219,15 +1467,17 @@ function samplePen(cx, cy) {
 function drawPenRing(pos) {
   const c = penOverlay.getContext('2d');
   c.clearRect(0, 0, penOverlay.width, penOverlay.height);
-  if (!pos) return;
-  const s = pos.scale, rad = Math.max(0.5, penDiameter / 2);
-  const ring = (lw, col) => { c.lineWidth = lw * s; c.strokeStyle = col; c.beginPath(); c.arc(pos.ix, pos.iy, rad, 0, Math.PI * 2); c.stroke(); };
+  if (!pos || !originalImageData) return;
+  const ov = penOverlay.width / originalImageData.width;      // 画像ピクセル → オーバーレイのピクセル
+  const sp = pos.scale * ov;                                  // 画面1px あたりのオーバーレイのピクセル数
+  const cx = pos.ix * ov, cy = pos.iy * ov, rad = Math.max(0.5, penDiameter / 2) * ov;
+  const ring = (lw, col) => { c.lineWidth = lw * sp; c.strokeStyle = col; c.beginPath(); c.arc(cx, cy, rad, 0, Math.PI * 2); c.stroke(); };
   ring(3.2, 'rgba(0,0,0,0.55)'); ring(1.3, '#fff');
   const cross = (lw, col) => {
-    const a = 4 * s;
-    c.lineWidth = lw * s; c.strokeStyle = col; c.beginPath();
-    c.moveTo(pos.ix - a, pos.iy); c.lineTo(pos.ix + a, pos.iy);
-    c.moveTo(pos.ix, pos.iy - a); c.lineTo(pos.ix, pos.iy + a); c.stroke();
+    const a = 4 * sp;
+    c.lineWidth = lw * sp; c.strokeStyle = col; c.beginPath();
+    c.moveTo(cx - a, cy); c.lineTo(cx + a, cy);
+    c.moveTo(cx, cy - a); c.lineTo(cx, cy + a); c.stroke();
   };
   cross(3, 'rgba(0,0,0,0.55)'); cross(1, '#fff');
 }
@@ -1286,7 +1536,7 @@ function setPenActive(on) {
 }
 
 function setPenSize(v) {
-  penDiameter = clamp(Math.round(v) || 1, 1, 200);
+  penDiameter = clamp(Math.round(v) || 1, 1, penMax);
   penSizeSlider.value = penDiameter; penSizeNumber.value = penDiameter;
   if (!penDrag) refreshPenHover();
 }
@@ -1304,7 +1554,7 @@ penOverlay.addEventListener('pointerdown', (e) => {
   const before = toneCurvePoints.length;
   const group  = gatherPenGroup(info);
   penDrag = { group, startYs: group.map(q => q.y), added: toneCurvePoints.length !== before, delta: 0, clientY0: e.clientY };
-  penOverlay.setPointerCapture(e.pointerId);
+  capturePointer(penOverlay, e);
   penHover = pos; drawPenRing(pos);
   curveGuide = info;
   if (penDrag.added) updateToneCurve(); else drawCurveUI();
@@ -1313,7 +1563,7 @@ penOverlay.addEventListener('pointerdown', (e) => {
 });
 
 penOverlay.addEventListener('pointermove', (e) => {
-  if (!penActive) return;
+  if (!penActive || !originalImageData) return;
   if (penDrag) {
     // 上へドラッグ=明るく、下=暗く（Shiftで1/4の細かさ）。グループ全体を同じ量だけ動かす
     const k = e.shiftKey ? 0.25 : 1;
@@ -1450,23 +1700,44 @@ function setupBandGraph(canvas, key, min, max) {
     for (let k = 0; k <= HUE_BANDS; k++) { const d = Math.abs(x - (BG_PAD + (canvas.width - 2 * BG_PAD) * k / HUE_BANDS)); if (d < bd) { bd = d; best = k; } }
     return best % HUE_BANDS;
   };
+  const doubleTap = makeDoubleTap();
+  let touchStart = null, lastType = 'mouse';
   canvas.addEventListener('pointerdown', (e) => {
+    lastType = e.pointerType;
     if (e.button !== 0) return;
-    bandDrag = { key, k: nearestBand(toX(e)) };
-    canvas.setPointerCapture(e.pointerId);
+    const k = nearestBand(toX(e));
+    e.preventDefault();
+    if (e.pointerType !== 'mouse') {
+      // タッチ: ダブルタップでその帯を 0 に戻す
+      if (doubleTap(e)) {
+        bandDrag = null; touchStart = null;
+        hueBands[key][k] = 0;
+        updateHueBands(); pushHistory();
+        return;
+      }
+      // 触れただけでは値を変えず、少し動かしてから追従する
+      bandDrag = { key, k };
+      touchStart = { x: e.clientX, y: e.clientY };
+      capturePointer(canvas, e);
+      drawBandGraphs();
+      return;
+    }
+    bandDrag = { key, k };
+    capturePointer(canvas, e);
     hueBands[key][bandDrag.k] = toV(e);
     updateHueBands();
-    e.preventDefault();
   });
   canvas.addEventListener('pointermove', (e) => {
     if (!bandDrag || bandDrag.key !== key) return;
+    if (touchStart) { if (!movedBeyond(touchStart, e)) return; touchStart = null; }
     hueBands[key][bandDrag.k] = toV(e);
     updateHueBands();
   });
-  const end = () => { if (bandDrag && bandDrag.key === key) { bandDrag = null; drawBandGraphs(); pushHistory(); } };
+  const end = () => { touchStart = null; if (bandDrag && bandDrag.key === key) { bandDrag = null; drawBandGraphs(); pushHistory(); } };
   canvas.addEventListener('pointerup', end);
   canvas.addEventListener('pointercancel', end);
-  canvas.addEventListener('dblclick', (e) => {       // ダブルクリックでその帯を 0 に戻す
+  canvas.addEventListener('dblclick', (e) => {       // ダブルクリックでその帯を 0 に戻す（タッチは pointerdown 側で処理）
+    if (lastType !== 'mouse') return;
     hueBands[key][nearestBand(toX(e))] = 0;
     updateHueBands(); pushHistory();
   });
@@ -1484,6 +1755,7 @@ hueBandsResetBtn.addEventListener('click', () => { hueBands = newHueBands(); upd
 //   輝度が同じで色相だけが違う画像でも、「色相」の項目で色が変わる
 // ================================================================
 const STYLE_XS = [0, 43, 85, 128, 170, 213, 255];
+const statStride = (n) => Math.max(1, Math.floor(n / 1.5e6)) | 1;   // 画素数が多いときの間引き幅（奇数にして縞と重ならないように）
 const styleHueSlider  = document.getElementById('styleHue');
 const styleHueNumber  = document.getElementById('styleHueNumber');
 let styleRef = null, styleRefId = 0;
@@ -1496,7 +1768,8 @@ let styleCache   = null;
 function hueStatsFromData(px, offsetDeg) {
   const w = new Float64Array(360), sw = new Float64Array(360);
   let n = 0, total = 0;
-  for (let i = 0; i < px.length; i += 4) {
+  const step = 4 * statStride(px.length / 4);
+  for (let i = 0; i < px.length; i += step) {
     if (px[i+3] === 0) continue;
     total++;
     const r = px[i], g = px[i+1], b = px[i+2];
@@ -1531,7 +1804,8 @@ function computeSourceHist() {
   const key = [imageId, params.brightness, params.contrast, params.levelBlack, params.levelMid, params.levelWhite].join('|');
   if (srcHistCache.key === key) return srcHistCache;
   const f = makePreCurveLum(), d = originalImageData.data, hist = new Float64Array(256);
-  for (let i = 0; i < d.length; i += 4) {
+  const step = 4 * statStride(d.length / 4);
+  for (let i = 0; i < d.length; i += step) {
     if (d[i+3] === 0) continue;
     hist[Math.round(clamp255(f(d[i], d[i+1], d[i+2])))]++;
   }
@@ -1828,6 +2102,9 @@ bindDirect(caYSlider,              caYNumber,             'caY',             -30
 bindDirect(laAmountSlider,         laAmountNumber,        'lineArtAmount',     0, 100);
 bindDirect(laSensSlider,           laSensNumber,          'lineArtSens',       0, 100);
 bindDirect(laThreshSlider,         laThreshNumber,        'lineArtThresh',     0, 100);
+bindDirect(noiseAmountSlider,      noiseAmountNumber,     'noiseAmount',       0, 100);
+bindDirect(noiseSizeSlider,        noiseSizeNumber,       'noiseSize',         1,  10);
+noiseMonoCheck.addEventListener('change', () => { params.noiseMono = noiseMonoCheck.checked; applyEffects(); pushHistory(); });
 
 // レベル補正（隣の点と連動するため個別実装）
 levelBlack.addEventListener('input', () => {
@@ -1865,6 +2142,9 @@ document.getElementById('reset').addEventListener('click', () => {
   laAmountSlider.value=0;  laAmountNumber.value=0;
   laSensSlider.value=50;   laSensNumber.value=50;
   laThreshSlider.value=15;  laThreshNumber.value=15;
+  noiseAmountSlider.value=0; noiseAmountNumber.value=0;
+  noiseSizeSlider.value=1;   noiseSizeNumber.value=1;
+  noiseMonoCheck.checked=true;
   levelBlack.value=0;  levelBlackValue.textContent=0;
   levelMid.value=1.0;  levelMidValue.textContent='1.00';
   levelWhite.value=255; levelWhiteValue.textContent=255;
@@ -1883,12 +2163,91 @@ document.getElementById('reset').addEventListener('click', () => {
   applyEffects(); pushHistory();
 });
 
-document.getElementById('save').addEventListener('click', () => {
-  const src  = (renderMode === 'gpu' && glSupported) ? glCanvas : canvas;
-  const link = document.createElement('a');
-  link.download = 'edited-image.png';
-  link.href = src.toDataURL('image/png');
-  link.click();
+// プレビューで編集しているとき、保存用に元の解像度で1回だけ処理する。描いた canvas を返す
+function renderFullResolution() {
+  const W = fullW, H = fullH;
+  const tmp = document.createElement('canvas');
+  tmp.width = W; tmp.height = H;
+  const tctx = tmp.getContext('2d', { willReadFrequently: true });
+  tctx.imageSmoothingQuality = 'high';
+  tctx.drawImage(fullSource, 0, 0, W, H);
+  renderScale = 1;
+
+  if (useGPU() && W <= glMaxSize && H <= glMaxSize) {
+    glCanvas.width = W; glCanvas.height = H;
+    if (gl.drawingBufferWidth >= W && gl.drawingBufferHeight >= H) {
+      gl.viewport(0, 0, W, H);
+      uploadImageTexture(tmp);
+      tmp.width = tmp.height = 0;
+      renderGPU();
+      return glCanvas;
+    }
+  }
+  // GPU で扱えない大きさなら CPU で処理する
+  const work = originalImageData;
+  originalImageData = tctx.getImageData(0, 0, W, H);
+  tmp.width = tmp.height = 0;
+  canvas.width = W; canvas.height = H;
+  try { applyEffectsCPU(); } finally { originalImageData = work; }
+  glCanvas.classList.add('layer-hidden'); canvas.classList.remove('layer-hidden');
+  return canvas;
+}
+
+// 保存後、編集用の解像度に戻す
+function restorePreview() {
+  const w = originalImageData.width, h = originalImageData.height;
+  renderScale = w / fullW;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  if (glSupported && gpuImageOK) {
+    if (glCanvas.width !== w || glCanvas.height !== h) { glCanvas.width = w; glCanvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    uploadImageTexture();
+    releaseBlurTargets();
+  }
+  renderNow();
+}
+
+const saveBtn = document.getElementById('save');
+saveBtn.addEventListener('click', () => {
+  if (!originalImageData || saveBtn.disabled) return;
+  flushEffects();                                       // 描画待ちがあれば先に反映する
+
+  const download = (src, done) => {
+    src.toBlob((blob) => {
+      if (done) done();
+      if (!blob) { alert('保存に失敗しました。画像が大きすぎる可能性があります。'); return; }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.download = 'edited-image.png';
+      link.href = url;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    }, 'image/png');
+  };
+
+  if (!fullSource) { download(useGPU() ? glCanvas : canvas); return; }
+
+  // 元の解像度で処理し直してから保存する（少し時間がかかるので表示を変える）
+  const label = saveBtn.textContent;
+  saveBtn.disabled = true; saveBtn.textContent = '保存中…';
+  const finish = () => { restorePreview(); saveBtn.disabled = false; saveBtn.textContent = label; };
+  setTimeout(() => {                                    // 「保存中…」を先に画面へ出す
+    try { download(renderFullResolution(), finish); }
+    catch (err) { console.error(err); finish(); alert('保存に失敗しました。画像が大きすぎる可能性があります。'); }
+  }, 30);
+});
+
+// ================================================================
+// スマホ用タブ
+// ================================================================
+const mobileTabs = document.getElementById('mobileTabs');
+mobileTabs.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-tab-btn]');
+  if (!btn) return;
+  document.body.dataset.mtab = btn.dataset.tabBtn;
+  mobileTabs.querySelectorAll('[data-tab-btn]').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('leftPanel').scrollTop = 0;
+  document.getElementById('rightPanel').scrollTop = 0;
 });
 
 // ================================================================
