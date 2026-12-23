@@ -1342,7 +1342,13 @@ function renderGPU() {
 // 処理方式・計測
 // ================================================================
 function measureCPU() { const t0 = performance.now(); applyEffectsCPU(); return performance.now() - t0; }
-function measureGPU() { const t0 = performance.now(); renderGPU(); gl.finish(); return performance.now() - t0; }
+// GPU の処理が終わるまで待つ。gl.finish() はブラウザによっては完了を待たずに戻るため、結果を1画素読み出して確実に待つ
+const gpuSyncPixel = new Uint8Array(4);
+function waitGPU() { gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, gpuSyncPixel); }
+function measureGPU() {
+  waitGPU();                                // 前の描画が残っていれば、先に終わらせる（計測に含めない）
+  const t0 = performance.now(); renderGPU(); waitGPU(); return performance.now() - t0;
+}
 
 const useGPU = () => renderMode === 'gpu' && glSupported && gpuImageOK;
 
@@ -1359,7 +1365,7 @@ function renderNow() {
   if (!originalImageData) return;
   if (useGPU()) {
     canvas.classList.add('layer-hidden'); glCanvas.classList.remove('layer-hidden');
-    // 計測用の gl.finish() は GPU の完了まで画面の操作を止めるので、タッチ端末では計測ボタンのときだけにする
+    // 計測用の完了待ち（waitGPU）は GPU の完了まで画面の操作を止めるので、タッチ端末では計測ボタンのときだけにする
     if (IS_TOUCH) renderGPU();
     else gpuTimeValue.textContent = measureGPU().toFixed(2);
   } else {
@@ -1383,9 +1389,62 @@ modeCPURadio.addEventListener('change', () => { if (modeCPURadio.checked) { pref
 
 benchmarkBtn.addEventListener('click', () => {
   if (!originalImageData) return;
-  cpuTimeValue.textContent = measureCPU().toFixed(2);
-  if (glSupported && gpuImageOK) { glBlurKey = ''; gpuTimeValue.textContent = measureGPU().toFixed(2); }
+  const cpuMs = measureCPU();
+  let gpuMs = null;
+  if (glSupported && gpuImageOK) { glBlurKey = ''; gpuMs = measureGPU(); }
+  cpuTimeValue.textContent = cpuMs.toFixed(2);
+  if (gpuMs !== null) gpuTimeValue.textContent = gpuMs.toFixed(2);
+
+  // 計測の記録に追加（CPU と GPU を分けて残す）
+  benchRecords.push({
+    gpu: gpuMs, cpu: cpuMs,
+    size: originalImageData.width + '×' + originalImageData.height,
+    cond: JSON.stringify([params, toneCurvePoints, hueBands]),
+  });
+  saveBenchRecords();
+  drawBenchRecords();
 });
+
+// ---- 比較計測の記録（ページを開き直しても残る）----
+const BENCH_KEY     = 'benchRecords2';   // 以前の計測方法の記録と混ざらないように名前を変えた
+const benchRows     = document.getElementById('benchRows');
+const benchTotals   = document.getElementById('benchTotals');
+const benchWarn     = document.getElementById('benchWarn');
+const benchSumBtn   = document.getElementById('benchSumBtn');
+const benchClearBtn = document.getElementById('benchClearBtn');
+let benchRecords = [];
+try { benchRecords = JSON.parse(localStorage.getItem(BENCH_KEY)) || []; } catch (_) {}
+
+function saveBenchRecords() { try { localStorage.setItem(BENCH_KEY, JSON.stringify(benchRecords)); } catch (_) {} }
+
+const benchText = v => v === null ? '―' : v.toFixed(2);
+function benchRow(label, gpu, cpu) {
+  const tr = document.createElement('tr');
+  [label, benchText(gpu), benchText(cpu)].forEach(t => { const td = document.createElement('td'); td.textContent = t; tr.appendChild(td); });
+  return tr;
+}
+
+function drawBenchRecords() {
+  benchRows.replaceChildren(...benchRecords.map((r, i) => benchRow(i + 1, r.gpu, r.cpu)));
+  benchTotals.replaceChildren();             // 記録が変わったら、前の合計は消す
+  const f = benchRecords[0];
+  benchWarn.textContent = benchRecords.some(r => r.size !== f.size || r.cond !== f.cond)
+    ? '画像サイズか補正の設定が違う記録が混ざっています。' : '';
+  benchSumBtn.disabled = benchClearBtn.disabled = benchRecords.length === 0;
+}
+
+benchSumBtn.addEventListener('click', () => {
+  const n = benchRecords.length;
+  if (!n) return;
+  const sum = key => benchRecords.some(r => r[key] === null) ? null : benchRecords.reduce((s, r) => s + r[key], 0);
+  const g = sum('gpu'), c = sum('cpu');
+  benchTotals.replaceChildren(
+    benchRow('合計', g, c),
+    benchRow('平均(' + n + '回)', g === null ? null : g / n, c === null ? null : c / n));
+});
+
+benchClearBtn.addEventListener('click', () => { benchRecords = []; saveBenchRecords(); drawBenchRecords(); });
+drawBenchRecords();
 
 // ================================================================
 // 共通: トーンカーブに入る直前の輝度（明度・コントラスト・レベル補正後）

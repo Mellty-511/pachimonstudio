@@ -131,6 +131,12 @@ aside {
   cursor: pointer;
 }
 .timing-display { font-size: 12px; font-family: monospace; line-height: 1.8; }
+#benchLog { margin-top: 8px; font-size: 12px; }
+#benchLog table { width: 100%; border-collapse: collapse; font-family: monospace; }
+#benchLog th, #benchLog td { padding: 2px 4px; text-align: right; border-bottom: 1px solid #bbb; }
+#benchLog th:first-child, #benchLog td:first-child { text-align: left; white-space: nowrap; }
+#benchTotals td { font-weight: bold; }
+#benchWarn { margin: 4px 0; color: #b00020; }
 .gpu-status-note { margin: 6px 0 0; font-size: 10px; color: #a33; }
 
 /* ── 右パネル: フィルター ── */

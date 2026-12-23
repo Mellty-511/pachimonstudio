@@ -96,6 +96,16 @@
         <div>GPU: <span id="gpuTimeValue">―</span> ms</div>
         <div>CPU: <span id="cpuTimeValue">―</span> ms</div>
       </div>
+      <div id="benchLog">
+        <table>
+          <thead><tr><th>回</th><th>GPU [ms]</th><th>CPU [ms]</th></tr></thead>
+          <tbody id="benchRows"></tbody>
+          <tfoot id="benchTotals"></tfoot>
+        </table>
+        <p id="benchWarn"></p>
+        <button id="benchSumBtn" type="button">足し合わせる</button>
+        <button id="benchClearBtn" type="button">記録を消す</button>
+      </div>
       <p class="gpu-status-note" id="gpuStatusNote"></p>
     </div>
 
